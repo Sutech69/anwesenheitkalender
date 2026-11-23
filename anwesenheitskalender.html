@@ -121,8 +121,7 @@
   table.cal td:hover { filter: brightness(1.13); }
   table.cal td.other-month { opacity: 0.25; cursor: default; }
   table.cal td.other-month:hover { filter: none; }
-  table.cal td.weekend-cell { cursor: default; background: #13161f; }
-  table.cal td.weekend-cell:hover { filter: none; }
+  table.cal td.weekend-cell { background: #13161f; }
 
   .cell-inner {
     padding: 4px 5px; height: 100%; display: flex; flex-direction: column; gap: 1px;
@@ -1027,13 +1026,14 @@ function renderMonth(m) {
         if(isBulkSel){ td.style.outline='2px solid #4f8ef7'; td.style.outlineOffset='-2px'; }
 
         // Background coloring
-        if(!weekend&&entries.length>0){
-          if(entries.length===1){
-            const a=getAttr(entries[0].attrId);
+        const colorEntries=weekend?entries.filter(e=>getAttr(e.attrId)?.type==='anwesend'):entries;
+        if(colorEntries.length>0){
+          if(colorEntries.length===1){
+            const a=getAttr(colorEntries[0].attrId);
             if(a) td.style.background=a.color;
           } else {
-            const pct=100/entries.length;
-            const stops=entries.map((e,i)=>{
+            const pct=100/colorEntries.length;
+            const stops=colorEntries.map((e,i)=>{
               const a=getAttr(e.attrId); const c=a?a.color:'#1e2334';
               return `${c} ${i*pct}% ${(i+1)*pct}%`;
             }).join(', ');
@@ -1073,12 +1073,10 @@ function renderMonth(m) {
           ${note?`<div style="font-size:0.57rem;color:${dateCol};opacity:0.55;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px">${note}</div>`:''}
         </div>`;
 
-        if(!weekend){
-          td.onclick=()=>{
-            if(state.bulkMode) toggleBulkDay(key,td);
-            else openDayModal(key,cell.day,m);
-          };
-        }
+        td.onclick=()=>{
+          if(state.bulkMode) toggleBulkDay(key,td);
+          else openDayModal(key,cell.day,m);
+        };
       }
       tr.appendChild(td);
     }
@@ -1092,12 +1090,14 @@ function renderMonth(m) {
 // Default hours for a workday (global fallback): Mo–Do = 7.9h, Fr = 6.9h
 function defaultHours(y,m,d) {
   const wd=weekday(y,m,d);
+  if(wd>=5) return 0;
   return wd===4 ? 6.9 : 7.9;
 }
 // Per-attr default hours (respects attr-level config)
 function attrDefaultHours(attr,y,m,d) {
   if(!attr) return 0;
   const wd=weekday(y,m,d);
+  if(wd>=5) return 0;
   const mo = attr.defaultHoursMo != null ? attr.defaultHoursMo : (attr.type==='anwesend'?7.9:0);
   const fr = attr.defaultHoursFr != null ? attr.defaultHoursFr : (attr.type==='anwesend'?6.9:0);
   return wd===4 ? fr : mo;
@@ -1119,7 +1119,19 @@ function renderStats(m) {
 
   for(let d=1;d<=dim;d++){
     const key=dateKey(y,m,d);
-    if(isWeekend(key)) continue;
+    if(isWeekend(key)){
+      // Wochenende: kein Soll, kein EA. Nur eingetragene Anwesend-/HO-Stunden zählen, komplett als Mehrstunden.
+      const seenWe=new Set();
+      getWorkEntries(key).forEach(e=>{
+        const a=getAttr(e.attrId); if(!a||a.type!=='anwesend') return;
+        const h=effectiveHours(e,y,m,d);
+        counts[a.id].hours+=h;
+        if(!seenWe.has(a.id)){ counts[a.id].days++; seenWe.add(a.id); }
+        istHours+=h; saldoIst+=h; hoQuotaNenner+=h;
+        if(a.countHO) hoQuotaZaehler+=h;
+      });
+      continue;
+    }
     const defH=defaultHours(y,m,d);
     const entries=getWorkEntries(key);
 
@@ -1672,12 +1684,13 @@ function renderOverviewTable() {
       const dim = daysInMonth(y, m);
       for(let d=1; d<=dim; d++) {
         const key = dateKey(y, m, d);
-        if(isWeekend(key)) continue;
+        const weekendDay = isWeekend(key);
         const entries = getWorkEntries(key);
         const seen = new Set();
         entries.forEach(e => {
           const a = getAttr(e.attrId);
           if(!a || !monthStats[y][m][a.id]) return;
+          if(weekendDay && a.type !== 'anwesend') return;
           const h = effectiveHours(e, y, m, d);
           monthStats[y][m][a.id].hours += h;
           if(!seen.has(a.id)) { monthStats[y][m][a.id].days++; seen.add(a.id); }
@@ -2058,10 +2071,15 @@ function parsePdfLines(lines) {
 
   for (const { m, conts } of groups) {
     const [,, dayS, monS, tgap, rest] = m;
-    if (tgap === 'FREI' || !year) continue;
+    if (!year) continue;
 
     const key = dateKey(year, parseInt(monS), parseInt(dayS));
     const r = rest.trim();
+    if (tgap === 'FREI') {
+      // Wochenende/Feiertag: nur importieren, wenn echte Zeitbuchung mit Stunden vorliegt (00:00–00:00 = bloße Abwesenheitsmarkierung)
+      const realTimes = /(?!00:00\s)\d{2}:\d{2}\s+\d{2}:\d{2}/.test(r);
+      if (!realTimes || !lineNums(r).length) continue;
+    }
     let typeName = '__normal__', istHours = 0, holidayName = null, mainCredited = false;
 
     // 4-digit BA code: "0040 Urlaub ...", "0520 Home Office ..."
@@ -2272,7 +2290,9 @@ function applyPdfImport() {
       let hours = istHours;
       if (hours === 0 && !noAutoFill) {
         const [y, mo, d] = key.split('-').map(Number);
-        hours = weekday(y, mo, d) === 4 ? 6.9 : 7.9;
+        const wd = weekday(y, mo, d);
+        if (wd >= 5) { skipped++; continue; }
+        hours = wd === 4 ? 6.9 : 7.9;
       }
       workEntries.push({ attrId, hours });
       if (holidayName && !dayNote) dayNote = holidayName;
